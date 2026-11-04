@@ -370,7 +370,7 @@ CATEGORY_MAP = {
 # -----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Instruction:
     pc: int
     opcode: str
@@ -386,7 +386,7 @@ class Instruction:
     jump_target: Optional[int]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MetadataInfo:
     original_size: int
     stripped_size: int
@@ -395,7 +395,7 @@ class MetadataInfo:
     length: Optional[int]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AnalysisSummary:
     bytecode_size: int
     instruction_count: int
@@ -420,7 +420,7 @@ class AnalysisSummary:
     category_counts: Dict[str, int]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ControlFlowEdge:
     source: int
     target: Optional[int]
@@ -428,7 +428,7 @@ class ControlFlowEdge:
     resolved: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AnalysisWarning:
     pc: Optional[int]
     code: str
@@ -453,18 +453,18 @@ def clean_raw_input(raw: str) -> str:
 
 
 def strip_0x(value: str) -> str:
-    return value[2:] if value.startswith("0x") else value
+    return value[2:] if value[:2].lower() == "0x" else value
 
 
 def validate_hex(body: str) -> None:
     if not body:
         raise ValueError("Empty bytecode")
+    if len(body) > MAX_BYTECODE_SIZE * 2:
+        raise ValueError(f"Bytecode exceeds maximum size: {MAX_BYTECODE_SIZE} bytes")
     if len(body) % 2:
         raise ValueError("Hex string length must be even")
     if not HEX_RE.fullmatch(body):
         raise ValueError("Invalid hex characters detected")
-    if len(body) // 2 > MAX_BYTECODE_SIZE:
-        raise ValueError(f"Bytecode exceeds maximum size: {MAX_BYTECODE_SIZE} bytes")
 
 
 # -----------------------------------------------------------------------------
@@ -630,7 +630,7 @@ def normalize_bytecode(raw: str, *, remove_metadata: bool) -> Tuple[bytes, Metad
 
 def load_from_file(path: Path, *, remove_metadata: bool) -> Tuple[bytes, MetadataInfo]:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise OSError(f"Failed reading file {path}: {exc}") from exc
     return normalize_bytecode(raw, remove_metadata=remove_metadata)
@@ -688,18 +688,19 @@ def disassemble_stream(bytecode: bytes) -> Iterator[Instruction]:
     while pc < length:
         byte_value = bytecode[pc]
         opcode, is_unknown = decode_opcode(byte_value)
-        operand_len = push_length(opcode)
+        operand_len = byte_value - 0x5F if 0x60 <= byte_value <= 0x7F else 0
         available_operand_len = min(operand_len, length - pc - 1)
         operand_bytes = bytecode[pc + 1 : pc + 1 + available_operand_len]
         size = 1 + available_operand_len
         is_push_truncated = available_operand_len < operand_len
         operand_hex = f"0x{operand_bytes.hex()}" if operand_len else None
         raw = bytecode[pc : pc + size].hex()
-        target = (
-            int.from_bytes(operand_bytes, "big")
-            if operand_len and not is_push_truncated
-            else None
-        )
+        if byte_value == 0x5F:  # PUSH0 places a literal zero on the stack.
+            target = 0
+        elif operand_len and not is_push_truncated:
+            target = int.from_bytes(operand_bytes, "big")
+        else:
+            target = None
 
         yield Instruction(
             pc=pc,
@@ -844,6 +845,26 @@ def classify_code(
     if ops & {"SLOAD", "SSTORE", "LOG0", "LOG1", "LOG2", "LOG3", "LOG4", "DELEGATECALL", "STATICCALL"}:
         runtime_score += 1
 
+    # EIP-1167 minimal proxies do not use CALLDATALOAD, but their standard
+    # runtime starts with calldata forwarding and delegates the call.
+    if (
+        len(instructions) >= 10
+        and [i.opcode for i in instructions[:10]] == [
+            "CALLDATASIZE",
+            "RETURNDATASIZE",
+            "RETURNDATASIZE",
+            "CALLDATACOPY",
+            "RETURNDATASIZE",
+            "RETURNDATASIZE",
+            "RETURNDATASIZE",
+            "CALLDATASIZE",
+            "RETURNDATASIZE",
+            "PUSH20",
+        ]
+        and "DELEGATECALL" in ops
+    ):
+        runtime_score += 6
+
     # Initcode commonly copies an embedded runtime image and RETURNs it.
     if "CODECOPY" in ops:
         creation_score += 4
@@ -895,17 +916,14 @@ def discover_jumpdests(instructions: Sequence[Instruction]) -> Set[int]:
 
 
 def _immediate_jump_target(instructions: Sequence[Instruction], idx: int) -> Optional[int]:
-    """Resolve only a provably immediate PUSH-based jump target.
+    """Resolve a directly preceding PUSH0..PUSH32 jump destination.
 
-    This intentionally stays conservative. A previous v7 implementation also
-    used the previous instruction, but without explicitly requiring PUSH, which
-    could accidentally reuse a non-jump constant. Dynamic stack-derived jumps
-    remain unresolved rather than being guessed.
+    Other stack-derived jumps remain unresolved instead of being guessed.
     """
     if idx <= 0:
         return None
     prev = instructions[idx - 1]
-    if not prev.opcode.startswith("PUSH") or prev.opcode == "PUSH0":
+    if not prev.opcode.startswith("PUSH"):
         return None
     if prev.is_push_truncated:
         return None
@@ -1061,15 +1079,15 @@ class Formatter:
         self.compact = compact
 
     def format_instruction(self, ins: Instruction) -> str:
-        opcode = ins.opcode
+        opcode_color = None
         if ins.is_invalid or ins.is_unknown or ins.is_push_truncated:
-            opcode = colorize(opcode, RED, enabled=self.color)
+            opcode_color = RED
         elif ins.is_jumpdest:
-            opcode = colorize(opcode, GREEN, enabled=self.color)
+            opcode_color = GREEN
         elif ins.category == "control_flow":
-            opcode = colorize(opcode, YELLOW, enabled=self.color)
+            opcode_color = YELLOW
         elif ins.category == "call_create":
-            opcode = colorize(opcode, BLUE, enabled=self.color)
+            opcode_color = BLUE
 
         extra = []
         if ins.jump_target is not None:
@@ -1085,11 +1103,21 @@ class Formatter:
 
         if self.compact:
             operand = ins.operand or ""
+            opcode = (
+                colorize(ins.opcode, opcode_color, enabled=self.color)
+                if opcode_color else ins.opcode
+            )
             return f"{ins.pc:04x}: {opcode} {operand} (gas={ins.gas}){extra_str}"
         else:
+            # Pad before inserting ANSI escapes so TTY columns remain aligned.
+            padded_opcode = f"{ins.opcode:<18}"
+            opcode = (
+                colorize(padded_opcode, opcode_color, enabled=self.color)
+                if opcode_color else padded_opcode
+            )
             return (
                 f"{ins.pc:06d}: "
-                f"{opcode:<18} "
+                f"{opcode} "
                 f"{(ins.operand or ''):<70} "
                 f"size={ins.size:<2} "
                 f"gas={ins.gas:<5} "
@@ -1361,10 +1389,19 @@ def main() -> int:
         # 4. Handle special --detect-creation
         if args.detect_creation:
             summary = analyzer.summary()
-            text = (
-                f"Code classification: {summary.code_kind} "
-                f"(runtime_score={summary.runtime_score}, creation_score={summary.creation_score})"
-            )
+            if args.json:
+                text = json.dumps({
+                    "code_kind": summary.code_kind,
+                    "runtime_score": summary.runtime_score,
+                    "creation_score": summary.creation_score,
+                    "runtime_likely": summary.runtime_likely,
+                    "creation_likely": summary.creation_likely,
+                }, indent=2, sort_keys=True)
+            else:
+                text = (
+                    f"Code classification: {summary.code_kind} "
+                    f"(runtime_score={summary.runtime_score}, creation_score={summary.creation_score})"
+                )
             if args.output is not None:
                 try:
                     atomic_write_text(args.output, text + "\n")
