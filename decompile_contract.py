@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-EVM Disassembler Pro v9.1
+EVM Disassembler Pro v9.2
 =========================
 
 A hardened, dependency‑free EVM bytecode disassembler and static analyzer.
@@ -29,22 +29,23 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import tempfile
 import logging
 import math
+import os
 import re
 import sys
+import tempfile
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 # -----------------------------------------------------------------------------
 # Constants & configuration
 # -----------------------------------------------------------------------------
 
-VERSION = "9.1"
+VERSION = "9.2"
 MAX_BYTECODE_SIZE = 50_000_000
 PANIC_SELECTOR = "4e487b71"
 HEX_RE = re.compile(r"^[0-9a-f]+$", re.IGNORECASE)
@@ -299,6 +300,9 @@ LOGIC_OPS = {
     "SAR",
     "CLZ",
 }
+TERMINAL_OPS = frozenset({"STOP", "RETURN", "REVERT", "INVALID", "SELFDESTRUCT"})
+JUMP_OPS = frozenset({"JUMP", "JUMPI"})
+
 CONTROL_FLOW_OPS = {
     "JUMP",
     "JUMPI",
@@ -383,6 +387,7 @@ class Instruction:
     is_unknown: bool
     is_jumpdest: bool
     is_push_truncated: bool
+    # Historical JSON field name: this is the PUSH literal, not a proven jump.
     jump_target: Optional[int]
 
 
@@ -447,7 +452,7 @@ def colorize(text: str, color: str, *, enabled: bool) -> str:
 
 
 def clean_raw_input(raw: str) -> str:
-    raw = COMMENT_RE.sub("", raw)
+    raw = COMMENT_RE.sub("", raw.removeprefix("\ufeff"))
     raw = re.sub(r"\s+", "", raw)
     return raw.lower()
 
@@ -473,9 +478,10 @@ def validate_hex(body: str) -> None:
 
 # The Solidity/Vyper CBOR suffix is a map, not just a byte beginning with 0xaN.
 # Require a well-formed map containing a known metadata key before stripping it.
-_METADATA_KEYS = frozenset({
-    "solc", "ipfs", "bzzr0", "bzzr1", "experimental", "vyper", "metadata"
-})
+_METADATA_VALUE_TYPES = {
+    "solc": (2, 3), "ipfs": (2,), "bzzr0": (2,), "bzzr1": (2,),
+    "experimental": (7,), "vyper": (2, 3, 4), "metadata": (2, 3, 4, 5),
+}
 
 
 def _read_cbor_item(data: bytes, pos: int, depth: int = 0) -> Tuple[int, Optional[str]]:
@@ -504,8 +510,8 @@ def _read_cbor_item(data: bytes, pos: int, depth: int = 0) -> Tuple[int, Optiona
         raise ValueError("Unsupported or invalid CBOR item")
 
     if major in (0, 1, 7):
-        if major == 7 and info == 31:
-            raise ValueError("Unexpected CBOR break")
+        if major == 7 and info == 24 and length < 32:
+            raise ValueError("Invalid CBOR simple value")
         return pos, None
 
     if major in (2, 3):
@@ -531,7 +537,8 @@ def _read_cbor_item(data: bytes, pos: int, depth: int = 0) -> Tuple[int, Optiona
         return end, None
 
     if major == 6:
-        return _read_cbor_item(data, pos, depth + 1)
+        end, _ = _read_cbor_item(data, pos, depth + 1)
+        return end, None  # A tagged item is not itself a text key.
 
     # Arrays and maps; indefinite collections terminate with a break (0xff).
     if length is not None and length > (len(data) - pos) // (2 if major == 5 else 1):
@@ -583,8 +590,13 @@ def _looks_like_compiler_metadata(data: bytes) -> bool:
             elif count >= pairs:
                 return found_key and pos == len(data)
             pos, key = _read_cbor_item(data, pos)
+            if pos >= len(data):
+                return False
+            value_major = data[pos] >> 5
             pos, _ = _read_cbor_item(data, pos)
-            if key in _METADATA_KEYS:
+            # Known compiler fields have recognizable CBOR value types.
+            # Keep generic metadata fields permissive for compiler variations.
+            if value_major in _METADATA_VALUE_TYPES.get(key, ()):
                 found_key = True
             count += 1
     except (ValueError, UnicodeError, RecursionError):
@@ -604,7 +616,16 @@ def strip_metadata_cbor(bytecode: bytes) -> Tuple[bytes, MetadataInfo]:
         return bytecode, no_strip
 
     start = original_size - meta_len - 2
-    if not _looks_like_compiler_metadata(bytecode[start:-2]):
+    if start == 0 or not _looks_like_compiler_metadata(bytecode[start:-2]):
+        return bytecode, no_strip
+
+    # A CBOR-looking byte sequence inside a PUSH operand is executable data,
+    # not a separate metadata suffix. Scan boundaries without allocating instructions.
+    pc = 0
+    while pc < start:
+        op = bytecode[pc]
+        pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+    if pc != start:
         return bytecode, no_strip
 
     stripped = bytecode[:start]
@@ -746,12 +767,14 @@ class Disassembler:
         if pc_start is None and pc_end is None:
             return self._instructions
 
-        return [
-            ins
-            for ins in self._instructions
-            if (pc_start is None or ins.pc >= pc_start)
-            and (pc_end is None or ins.pc <= pc_end)
-        ]
+        # Instructions are ordered by PC; avoid scanning the whole cache.
+        start = 0 if pc_start is None else bisect_left(
+            self._instructions, pc_start, key=lambda ins: ins.pc
+        )
+        end = len(self._instructions) if pc_end is None else bisect_right(
+            self._instructions, pc_end, key=lambda ins: ins.pc
+        )
+        return self._instructions[start:end]
 
 
 # -----------------------------------------------------------------------------
@@ -769,45 +792,85 @@ def extract_function_selectors(instructions: Sequence[Instruction]) -> List[str]
     if not instructions:
         return []
 
-    # A normal ABI dispatcher reads calldata early. Keep the scan bounded so a
-    # CALLDATALOAD deep inside a function does not validate unrelated PUSH4s.
-    early = instructions[: min(160, len(instructions))]
-    if not any(i.opcode == "CALLDATALOAD" for i in early):
+    # Require calldata evidence *before* a comparison, and a real JUMPDEST.
+    # This still is heuristic: it does not prove that the compared stack value
+    # is the ABI selector or that the dispatcher is reachable.
+    image_start = _runtime_image_start(instructions)
+    start_idx = 0 if image_start is None else bisect_left(
+        instructions, image_start, key=lambda ins: ins.pc
+    )
+    pc_base = image_start if image_start is not None else 0
+    first_load = next((idx for idx in range(start_idx, min(start_idx + 160, len(instructions)))
+                       if instructions[idx].opcode == "CALLDATALOAD"), None)
+    if first_load is None:
         return []
 
+    jumpdests = discover_jumpdests(instructions)
     selectors: Set[str] = set()
     n = len(instructions)
-    for idx, ins in enumerate(instructions):
+    for idx in range(first_load + 1, n):
+        ins = instructions[idx]
         if ins.opcode != "PUSH4" or not ins.operand or ins.is_push_truncated:
             continue
-
-        # Typical forms include:
-        #   DUP1 PUSH4 <sel> EQ PUSH2 <dst> JUMPI
-        # and minor compiler variations with DUP/SWAP/PUSH between EQ/JUMPI.
-        eq_idx: Optional[int] = None
-        for j in range(idx + 1, min(idx + 4, n)):
-            if instructions[j].opcode == "EQ":
-                eq_idx = j
-                break
-            if instructions[j].opcode in CONTROL_FLOW_OPS:
-                break
-        if eq_idx is None:
+        # Common compiler output: PUSH4 selector [SWAP1] EQ PUSHn dest JUMPI.
+        # Do not accept unrelated stack/arithmetic operations in the gap.
+        eq_idx = idx + 1
+        if eq_idx < n and instructions[eq_idx].opcode == "SWAP1":
+            eq_idx += 1
+        if eq_idx + 2 >= n or instructions[eq_idx].opcode != "EQ":
             continue
-
-        jumpi_idx: Optional[int] = None
-        for j in range(eq_idx + 1, min(eq_idx + 6, n)):
-            if instructions[j].opcode == "JUMPI":
-                jumpi_idx = j
-                break
-            if instructions[j].opcode in {"JUMP", "STOP", "RETURN", "REVERT", "INVALID", "SELFDESTRUCT"}:
-                break
-        if jumpi_idx is None:
+        if instructions[eq_idx + 2].opcode != "JUMPI":
             continue
-
+        target = _immediate_jump_target(instructions, eq_idx + 2)
+        if target is None or target + pc_base not in jumpdests:
+            continue
         selector = ins.operand[2:]
-        if selector not in {"00000000", "ffffffff", PANIC_SELECTOR}:
-            selectors.add(selector)
+        # Zero, all-ones and panic's selector are valid four-byte values too.
+        # A mask/error literal alone cannot satisfy the comparison pattern.
+        selectors.add(selector)
     return sorted(selectors)
+
+
+def _runtime_image_start(instructions: Sequence[Instruction]) -> Optional[int]:
+    """Locate the runtime image in common literal CODECOPY/RETURN epilogues.
+
+    The copied image must start immediately after RETURN (optionally after
+    Solidity's INVALID separator). Do not require its full declared size to
+    remain after metadata stripping.
+    """
+    for idx, ins in enumerate(instructions):
+        if ins.opcode != "CODECOPY" or idx < 3 or idx + 2 >= len(instructions):
+            continue
+        offset, dest = instructions[idx - 2:idx]
+        if offset.jump_target is None or dest.jump_target != 0:
+            continue
+        # PUSH size DUP1 PUSH offset PUSH0 CODECOPY PUSH0 RETURN
+        if instructions[idx - 3].opcode == "DUP1" and idx >= 4:
+            size = instructions[idx - 4].jump_target
+            ret = instructions[idx + 2]
+            if instructions[idx + 1].jump_target != 0:
+                continue
+        # PUSH size PUSH offset PUSH0 CODECOPY PUSH size PUSH0 RETURN
+        else:
+            size = instructions[idx - 3].jump_target
+            if idx + 3 >= len(instructions):
+                continue
+            if (instructions[idx + 1].jump_target != size
+                    or instructions[idx + 2].jump_target != 0):
+                continue
+            ret = instructions[idx + 3]
+        if not size or ret.opcode != "RETURN":
+            continue
+        start = ret.pc + ret.size
+        if offset.jump_target in (start, start + 1):
+            # If skipping a byte, it must be the conventional INVALID separator.
+            if offset.jump_target == start + 1:
+                ret_idx = idx + (2 if instructions[idx - 3].opcode == "DUP1" else 3)
+                if ret_idx + 1 >= len(instructions) or not instructions[ret_idx + 1].is_invalid:
+                    continue
+            if offset.jump_target < instructions[-1].pc + instructions[-1].size:
+                return offset.jump_target
+    return None
 
 
 def classify_code(
@@ -870,6 +933,9 @@ def classify_code(
         creation_score += 4
     if "CODECOPY" in ops and "RETURN" in ops:
         creation_score += 3
+    # Embedded runtime opcodes must not outweigh a recognizable deploy epilogue.
+    if _runtime_image_start(instructions) is not None:
+        creation_score += 8
     if len(instructions) >= 3:
         prologue = [i.opcode for i in instructions[:3]]
         if prologue == ["PUSH1", "PUSH1", "MSTORE"]:
@@ -923,37 +989,42 @@ def _immediate_jump_target(instructions: Sequence[Instruction], idx: int) -> Opt
     if idx <= 0:
         return None
     prev = instructions[idx - 1]
-    if not prev.opcode.startswith("PUSH"):
+    if prev.pc + prev.size != instructions[idx].pc or not prev.opcode.startswith("PUSH"):
         return None
     if prev.is_push_truncated:
         return None
     return prev.jump_target
 
 
+def _iter_cfg_edges(
+    instructions: Sequence[Instruction], *, warnings_only: bool = False
+) -> Iterator[ControlFlowEdge]:
+    """Yield conservative instruction-level edges without retaining a graph."""
+    jumpdests = discover_jumpdests(instructions)
+    n = len(instructions)
+    for idx, ins in enumerate(instructions):
+        nxt = instructions[idx + 1].pc if idx + 1 < n else None
+        if nxt != ins.pc + ins.size:
+            nxt = None  # A filtered instruction sequence may contain gaps.
+        # For warnings, ordinary fallthroughs matter only at JUMPDESTs.
+        include_fallthrough = nxt is not None and (not warnings_only or nxt in jumpdests)
+        if ins.opcode in JUMP_OPS:
+            target = _immediate_jump_target(instructions, idx)
+            kind = "jump_true" if ins.opcode == "JUMPI" else "jump"
+            yield ControlFlowEdge(ins.pc, target, kind, target in jumpdests)
+            if ins.opcode == "JUMPI" and include_fallthrough:
+                yield ControlFlowEdge(ins.pc, nxt, "fallthrough", True)
+        elif ins.opcode not in TERMINAL_OPS and not ins.is_unknown and include_fallthrough:
+            yield ControlFlowEdge(ins.pc, nxt, "fallthrough", True)
+
+
 def build_cfg_edges(instructions: Sequence[Instruction]) -> List[ControlFlowEdge]:
     """Build a conservative instruction-level CFG for legacy EVM bytecode."""
-    if not instructions:
-        return []
-    jumpdests = discover_jumpdests(instructions)
-    edges: List[ControlFlowEdge] = []
-    terminal = {"STOP", "RETURN", "REVERT", "INVALID", "SELFDESTRUCT"}
-
-    for idx, ins in enumerate(instructions):
-        nxt = instructions[idx + 1].pc if idx + 1 < len(instructions) else None
-        if ins.opcode in {"JUMP", "JUMPI"}:
-            target = _immediate_jump_target(instructions, idx)
-            resolved = target is not None and target in jumpdests
-            kind = "jump_true" if ins.opcode == "JUMPI" else "jump"
-            edges.append(ControlFlowEdge(ins.pc, target, kind, resolved))
-            if ins.opcode == "JUMPI" and nxt is not None:
-                edges.append(ControlFlowEdge(ins.pc, nxt, "fallthrough", True))
-        elif ins.opcode not in terminal and not ins.is_unknown and nxt is not None:
-            edges.append(ControlFlowEdge(ins.pc, nxt, "fallthrough", True))
-    return edges
+    return list(_iter_cfg_edges(instructions))
 
 
 def collect_warnings(
-    instructions: Sequence[Instruction], edges: Sequence[ControlFlowEdge]
+    instructions: Sequence[Instruction], edges: Iterable[ControlFlowEdge]
 ) -> List[AnalysisWarning]:
     warnings: List[AnalysisWarning] = []
     for ins in instructions:
@@ -966,22 +1037,25 @@ def collect_warnings(
                 AnalysisWarning(ins.pc, "TRUNCATED_PUSH", f"{ins.opcode} has incomplete operand")
             )
 
-    unresolved_jump_exists = False
+    dynamic_jump_exists = False
+    jumpdests = discover_jumpdests(instructions)
+    targeted = set()
     for edge in edges:
+        if edge.resolved and edge.target in jumpdests:
+            targeted.add(edge.target)
         if edge.kind.startswith("jump") and not edge.resolved:
-            unresolved_jump_exists = True
+            dynamic_jump_exists |= edge.target is None
             msg = "Dynamic jump target" if edge.target is None else f"Target {edge.target} is not a JUMPDEST"
             warnings.append(AnalysisWarning(edge.source, "UNRESOLVED_JUMP", msg))
 
     # Do not label untargeted JUMPDESTs unreachable while dynamic jumps exist:
     # a dynamic edge may legitimately point to any of them.
-    if not unresolved_jump_exists:
-        targeted = {e.target for e in edges if e.resolved and e.target is not None}
+    if not dynamic_jump_exists:
         entry_pc = instructions[0].pc if instructions else None
         for ins in instructions:
             if ins.is_jumpdest and ins.pc != entry_pc and ins.pc not in targeted:
                 warnings.append(
-                    AnalysisWarning(ins.pc, "UNTARGETED_JUMPDEST", "No statically resolved incoming jump edge")
+                    AnalysisWarning(ins.pc, "UNTARGETED_JUMPDEST", "No statically resolved incoming control-flow edge")
                 )
     return warnings
 
@@ -1005,7 +1079,9 @@ class Analyzer:
     @property
     def warnings(self) -> List[AnalysisWarning]:
         if self._warnings is None:
-            self._warnings = collect_warnings(self.instructions, self.edges)
+            # Summary/warnings need not materialize every fallthrough edge.
+            edges = self._edges if self._edges is not None else _iter_cfg_edges(self.instructions, warnings_only=True)
+            self._warnings = collect_warnings(self.instructions, edges)
         return self._warnings
 
     def summary(self) -> AnalysisSummary:
@@ -1091,7 +1167,7 @@ class Formatter:
 
         extra = []
         if ins.jump_target is not None:
-            extra.append(f"target={ins.jump_target}")
+            extra.append(f"value={ins.jump_target}")
         if ins.is_invalid:
             extra.append("INVALID")
         if ins.is_unknown:
@@ -1275,10 +1351,11 @@ def atomic_write_text(path: Path, text: str) -> None:
         if old_mode is not None:
             os.chmod(tmp, old_mode)
         os.replace(tmp, path)
-    except Exception:
+    except BaseException:
+        # Also remove the temporary file on Ctrl-C/SystemExit.
         try:
             tmp.unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             pass
         raise
 
@@ -1292,6 +1369,7 @@ def parse_args() -> argparse.Namespace:
         description=f"EVM Disassembler Pro v{VERSION}",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--bytecode", help="Raw hex bytecode (with or without 0x prefix)")
     src.add_argument("--file", type=Path, help="Read bytecode from file (hex, with comments allowed)")
@@ -1338,7 +1416,7 @@ def main() -> int:
     setup_logging(args.debug)
 
     try:
-        if args.summary_only and (args.category or args.search):
+        if args.summary_only and (args.category is not None or args.search is not None):
             raise ValueError("--summary-only cannot be combined with --category/--search")
         if args.pc_start is not None and args.pc_start < 0:
             raise ValueError("--pc-start must be >= 0")
@@ -1346,7 +1424,7 @@ def main() -> int:
             raise ValueError("--pc-end must be >= 0")
         if args.pc_start is not None and args.pc_end is not None and args.pc_start > args.pc_end:
             raise ValueError("--pc-start must be <= --pc-end")
-        if args.search:
+        if args.search is not None:
             search = strip_0x(re.sub(r"\s+", "", args.search)).lower()
             if not search or not HEX_RE.fullmatch(search):
                 raise ValueError("--search must be a hexadecimal substring")
@@ -1388,19 +1466,20 @@ def main() -> int:
 
         # 4. Handle special --detect-creation
         if args.detect_creation:
-            summary = analyzer.summary()
+            # Classification-only output does not need hashing, entropy or CFG warnings.
+            kind, runtime_score, creation_score = classify_code(full_instructions)
             if args.json:
                 text = json.dumps({
-                    "code_kind": summary.code_kind,
-                    "runtime_score": summary.runtime_score,
-                    "creation_score": summary.creation_score,
-                    "runtime_likely": summary.runtime_likely,
-                    "creation_likely": summary.creation_likely,
+                    "code_kind": kind,
+                    "runtime_score": runtime_score,
+                    "creation_score": creation_score,
+                    "runtime_likely": kind == "runtime" or (kind == "ambiguous" and runtime_score > creation_score),
+                    "creation_likely": kind == "creation" or (kind == "ambiguous" and creation_score > runtime_score),
                 }, indent=2, sort_keys=True)
             else:
                 text = (
-                    f"Code classification: {summary.code_kind} "
-                    f"(runtime_score={summary.runtime_score}, creation_score={summary.creation_score})"
+                    f"Code classification: {kind} "
+                    f"(runtime_score={runtime_score}, creation_score={creation_score})"
                 )
             if args.output is not None:
                 try:
@@ -1409,7 +1488,7 @@ def main() -> int:
                     LOG.error("Failed writing %s: %s", args.output, exc)
                     return EXIT_WRITE_ERROR
             else:
-                print(text)
+                print(text, flush=True)
             return EXIT_SUCCESS
 
         # 5. Format output
@@ -1448,7 +1527,7 @@ def main() -> int:
                 return EXIT_WRITE_ERROR
             LOG.info("Saved output to %s", args.output)
         else:
-            print(text)
+            print(text, flush=True)
 
         return EXIT_SUCCESS
 
@@ -1456,7 +1535,12 @@ def main() -> int:
         LOG.error("Invalid bytecode: %s", e)
         return EXIT_INVALID_BYTECODE
     except BrokenPipeError:
-        # Typical when piping into `head`; avoid a noisy traceback.
+        # Prevent another BrokenPipeError during Python's final stdout flush.
+        try:
+            with open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass
         return EXIT_SUCCESS
     except OSError as exc:
         LOG.error("%s", exc)
