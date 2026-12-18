@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-EVM Disassembler Pro v9.2
+EVM Disassembler Pro v9.3
 =========================
 
 A hardened, dependency‑free EVM bytecode disassembler and static analyzer.
@@ -45,7 +45,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set,
 # Constants & configuration
 # -----------------------------------------------------------------------------
 
-VERSION = "9.2"
+VERSION = "9.3"
 MAX_BYTECODE_SIZE = 50_000_000
 PANIC_SELECTOR = "4e487b71"
 HEX_RE = re.compile(r"^[0-9a-f]+$", re.IGNORECASE)
@@ -699,6 +699,14 @@ def push_length(opcode: str) -> int:
     return 0
 
 
+# Cache invariant properties for the 256 possible byte values.
+_OPCODE_INFO = tuple(
+    (name, unknown, GAS_FALLBACK.get(name, -1), opcode_category(name))
+    for name, unknown in (decode_opcode(value) for value in range(256))
+)
+_SINGLE_BYTE_HEX = tuple(f"{value:02x}" for value in range(256))
+
+
 def disassemble_stream(bytecode: bytes) -> Iterator[Instruction]:
     """
     Lazy instruction generator. Each instruction is yielded as it is decoded.
@@ -708,14 +716,14 @@ def disassemble_stream(bytecode: bytes) -> Iterator[Instruction]:
 
     while pc < length:
         byte_value = bytecode[pc]
-        opcode, is_unknown = decode_opcode(byte_value)
+        opcode, is_unknown, gas, category = _OPCODE_INFO[byte_value]
         operand_len = byte_value - 0x5F if 0x60 <= byte_value <= 0x7F else 0
         available_operand_len = min(operand_len, length - pc - 1)
         operand_bytes = bytecode[pc + 1 : pc + 1 + available_operand_len]
         size = 1 + available_operand_len
         is_push_truncated = available_operand_len < operand_len
         operand_hex = f"0x{operand_bytes.hex()}" if operand_len else None
-        raw = bytecode[pc : pc + size].hex()
+        raw = _SINGLE_BYTE_HEX[byte_value] if size == 1 else bytecode[pc : pc + size].hex()
         if byte_value == 0x5F:  # PUSH0 places a literal zero on the stack.
             target = 0
         elif operand_len and not is_push_truncated:
@@ -729,8 +737,8 @@ def disassemble_stream(bytecode: bytes) -> Iterator[Instruction]:
             operand=operand_hex,
             size=size,
             raw=raw,
-            gas=GAS_FALLBACK.get(opcode, -1),
-            category=opcode_category(opcode),
+            gas=gas,
+            category=category,
             is_invalid=(byte_value == 0xFE),
             is_unknown=is_unknown,
             is_jumpdest=(opcode == "JUMPDEST"),
@@ -795,19 +803,24 @@ def extract_function_selectors(instructions: Sequence[Instruction]) -> List[str]
     # Require calldata evidence *before* a comparison, and a real JUMPDEST.
     # This still is heuristic: it does not prove that the compared stack value
     # is the ABI selector or that the dispatcher is reachable.
-    image_start = _runtime_image_start(instructions)
-    start_idx = 0 if image_start is None else bisect_left(
-        instructions, image_start, key=lambda ins: ins.pc
+    image = _runtime_image_bounds(instructions)
+    pc_base = image[0] if image is not None else 0
+    start_idx = 0 if image is None else bisect_left(
+        instructions, pc_base, key=lambda ins: ins.pc
     )
-    pc_base = image_start if image_start is not None else 0
-    first_load = next((idx for idx in range(start_idx, min(start_idx + 160, len(instructions)))
+    n = len(instructions) if image is None else bisect_left(
+        instructions, image[1], key=lambda ins: ins.pc
+    )
+    first_load = next((idx for idx in range(start_idx, min(start_idx + 160, n))
                        if instructions[idx].opcode == "CALLDATALOAD"), None)
     if first_load is None:
         return []
 
-    jumpdests = discover_jumpdests(instructions)
+    jumpdests = {
+        instructions[j].pc for j in range(start_idx, n)
+        if instructions[j].is_jumpdest
+    }
     selectors: Set[str] = set()
-    n = len(instructions)
     for idx in range(first_load + 1, n):
         ins = instructions[idx]
         if ins.opcode != "PUSH4" or not ins.operand or ins.is_push_truncated:
@@ -821,6 +834,11 @@ def extract_function_selectors(instructions: Sequence[Instruction]) -> List[str]
             continue
         if instructions[eq_idx + 2].opcode != "JUMPI":
             continue
+        if any(
+            instructions[j].pc + instructions[j].size != instructions[j + 1].pc
+            for j in range(idx, eq_idx + 2)
+        ):
+            continue
         target = _immediate_jump_target(instructions, eq_idx + 2)
         if target is None or target + pc_base not in jumpdests:
             continue
@@ -831,13 +849,18 @@ def extract_function_selectors(instructions: Sequence[Instruction]) -> List[str]
     return sorted(selectors)
 
 
-def _runtime_image_start(instructions: Sequence[Instruction]) -> Optional[int]:
-    """Locate the runtime image in common literal CODECOPY/RETURN epilogues.
+def _runtime_image_bounds(
+    instructions: Sequence[Instruction],
+) -> Optional[Tuple[int, int]]:
+    """Locate a common literal CODECOPY/RETURN deployment epilogue.
 
-    The copied image must start immediately after RETURN (optionally after
-    Solidity's INVALID separator). Do not require its full declared size to
-    remain after metadata stripping.
+    Return the embedded runtime's half-open range in file PCs. Its declared
+    length may include a removed CBOR suffix (at most 65535 + 2 bytes).
+    This is still a heuristic, not execution of the constructor.
     """
+    if not instructions:
+        return None
+    code_end = instructions[-1].pc + instructions[-1].size
     for idx, ins in enumerate(instructions):
         if ins.opcode != "CODECOPY" or idx < 3 or idx + 2 >= len(instructions):
             continue
@@ -846,31 +869,48 @@ def _runtime_image_start(instructions: Sequence[Instruction]) -> Optional[int]:
             continue
         # PUSH size DUP1 PUSH offset PUSH0 CODECOPY PUSH0 RETURN
         if instructions[idx - 3].opcode == "DUP1" and idx >= 4:
-            size = instructions[idx - 4].jump_target
-            ret = instructions[idx + 2]
+            first_idx = idx - 4
+            size = instructions[first_idx].jump_target
+            ret_idx = idx + 2
             if instructions[idx + 1].jump_target != 0:
                 continue
         # PUSH size PUSH offset PUSH0 CODECOPY PUSH size PUSH0 RETURN
         else:
-            size = instructions[idx - 3].jump_target
-            if idx + 3 >= len(instructions):
+            first_idx = idx - 3
+            size = instructions[first_idx].jump_target
+            ret_idx = idx + 3
+            if ret_idx >= len(instructions):
                 continue
             if (instructions[idx + 1].jump_target != size
                     or instructions[idx + 2].jump_target != 0):
                 continue
-            ret = instructions[idx + 3]
+        ret = instructions[ret_idx]
         if not size or ret.opcode != "RETURN":
             continue
+        # Filtered instruction sequences may contain gaps.
+        if any(
+            instructions[j].pc + instructions[j].size != instructions[j + 1].pc
+            for j in range(first_idx, ret_idx)
+        ):
+            continue
         start = ret.pc + ret.size
-        if offset.jump_target in (start, start + 1):
-            # If skipping a byte, it must be the conventional INVALID separator.
-            if offset.jump_target == start + 1:
-                ret_idx = idx + (2 if instructions[idx - 3].opcode == "DUP1" else 3)
-                if ret_idx + 1 >= len(instructions) or not instructions[ret_idx + 1].is_invalid:
-                    continue
-            if offset.jump_target < instructions[-1].pc + instructions[-1].size:
-                return offset.jump_target
+        image_start = offset.jump_target
+        if image_start == start + 1:
+            if (ret_idx + 1 >= len(instructions)
+                    or instructions[ret_idx + 1].pc != start
+                    or not instructions[ret_idx + 1].is_invalid):
+                continue
+        elif image_start != start:
+            continue
+        declared_end = image_start + size
+        if image_start < code_end and declared_end <= code_end + 65537:
+            return image_start, min(declared_end, code_end)
     return None
+
+
+def _runtime_image_start(instructions: Sequence[Instruction]) -> Optional[int]:
+    bounds = _runtime_image_bounds(instructions)
+    return bounds[0] if bounds is not None else None
 
 
 def classify_code(
@@ -999,19 +1039,33 @@ def _immediate_jump_target(instructions: Sequence[Instruction], idx: int) -> Opt
 def _iter_cfg_edges(
     instructions: Sequence[Instruction], *, warnings_only: bool = False
 ) -> Iterator[ControlFlowEdge]:
-    """Yield conservative instruction-level edges without retaining a graph."""
+    """Yield conservative instruction-level edges in file PC coordinates.
+
+    When a deployment epilogue identifies an embedded runtime, its JUMP
+    operands are runtime-relative, not relative to the creation bytecode.
+    """
     jumpdests = discover_jumpdests(instructions)
+    image = _runtime_image_bounds(instructions)
     n = len(instructions)
     for idx, ins in enumerate(instructions):
         nxt = instructions[idx + 1].pc if idx + 1 < n else None
         if nxt != ins.pc + ins.size:
             nxt = None  # A filtered instruction sequence may contain gaps.
+        in_runtime = image is not None and image[0] <= ins.pc < image[1]
+        if image is not None and nxt is not None:
+            if (image[0] <= nxt < image[1]) != in_runtime:
+                nxt = None  # Separate creation and deployment address spaces.
         # For warnings, ordinary fallthroughs matter only at JUMPDESTs.
         include_fallthrough = nxt is not None and (not warnings_only or nxt in jumpdests)
         if ins.opcode in JUMP_OPS:
             target = _immediate_jump_target(instructions, idx)
             kind = "jump_true" if ins.opcode == "JUMPI" else "jump"
-            yield ControlFlowEdge(ins.pc, target, kind, target in jumpdests)
+            if in_runtime and target is not None:
+                target += image[0]
+                resolved = image[0] <= target < image[1] and target in jumpdests
+            else:
+                resolved = target in jumpdests
+            yield ControlFlowEdge(ins.pc, target, kind, resolved)
             if ins.opcode == "JUMPI" and include_fallthrough:
                 yield ControlFlowEdge(ins.pc, nxt, "fallthrough", True)
         elif ins.opcode not in TERMINAL_OPS and not ins.is_unknown and include_fallthrough:
@@ -1052,8 +1106,10 @@ def collect_warnings(
     # a dynamic edge may legitimately point to any of them.
     if not dynamic_jump_exists:
         entry_pc = instructions[0].pc if instructions else None
+        runtime_entry = _runtime_image_start(instructions)
         for ins in instructions:
-            if ins.is_jumpdest and ins.pc != entry_pc and ins.pc not in targeted:
+            if (ins.is_jumpdest and ins.pc not in (entry_pc, runtime_entry)
+                    and ins.pc not in targeted):
                 warnings.append(
                     AnalysisWarning(ins.pc, "UNTARGETED_JUMPDEST", "No statically resolved incoming control-flow edge")
                 )
@@ -1089,10 +1145,22 @@ class Analyzer:
             return self._summary
 
         gas_total = gas_count = 0
+        jumpdest_count = invalid_count = unknown_count = truncated_count = 0
+        opcodes: Set[str] = set()
+        categories: Counter[str] = Counter()
+        has_panic = False
         for ins in self.instructions:
             if ins.gas >= 0:
                 gas_total += ins.gas
                 gas_count += 1
+            jumpdest_count += ins.is_jumpdest
+            invalid_count += ins.is_invalid
+            unknown_count += ins.is_unknown
+            truncated_count += ins.is_push_truncated
+            opcodes.add(ins.opcode)
+            categories[ins.category] += 1
+            if ins.opcode == "PUSH4" and ins.operand == f"0x{PANIC_SELECTOR}":
+                has_panic = True
         selectors = extract_function_selectors(self.instructions)
         code_kind, runtime_score, creation_score = classify_code(self.instructions, selectors)
         runtime = code_kind == "runtime" or (code_kind == "ambiguous" and runtime_score > creation_score)
@@ -1101,17 +1169,14 @@ class Analyzer:
         self._summary = AnalysisSummary(
             bytecode_size=len(self.bytecode),
             instruction_count=len(self.instructions),
-            unique_opcodes=len({i.opcode for i in self.instructions}),
-            jumpdest_count=sum(1 for i in self.instructions if i.is_jumpdest),
-            invalid_count=sum(1 for i in self.instructions if i.is_invalid),
-            unknown_count=sum(1 for i in self.instructions if i.is_unknown),
-            truncated_push_count=sum(1 for i in self.instructions if i.is_push_truncated),
+            unique_opcodes=len(opcodes),
+            jumpdest_count=jumpdest_count,
+            invalid_count=invalid_count,
+            unknown_count=unknown_count,
+            truncated_push_count=truncated_count,
             function_selectors=selectors,
             selector_count=len(selectors),
-            has_panic_selector=any(
-                i.opcode == "PUSH4" and i.operand == f"0x{PANIC_SELECTOR}"
-                for i in self.instructions
-            ),
+            has_panic_selector=has_panic,
             entropy=calculate_entropy(self.bytecode),
             avg_gas=round(gas_total / gas_count, 2) if gas_count else 0.0,
             runtime_likely=runtime,
@@ -1122,7 +1187,7 @@ class Analyzer:
             estimated_static_gas=gas_total,
             warning_count=len(self.warnings),
             sha256=hashlib.sha256(self.bytecode).hexdigest(),
-            category_counts=dict(sorted(Counter(i.category for i in self.instructions).items())),
+            category_counts=dict(sorted(categories.items())),
         )
         return self._summary
 
@@ -1211,6 +1276,35 @@ class Formatter:
                 continue
             yield ins
 
+    def iter_text_lines(
+        self,
+        show_summary: bool,
+        show_cfg: bool,
+        show_warnings: bool,
+        show_instructions: bool = True,
+        filter_category: Optional[str] = None,
+        search_hex: Optional[str] = None,
+    ) -> Iterator[str]:
+        """Render instruction listings lazily, without retaining their text."""
+        if show_instructions:
+            for ins in self._visible_instructions(filter_category, search_hex):
+                yield self.format_instruction(ins)
+
+        if self.metadata.stripped:
+            yield ""
+            yield (
+                f"Metadata stripped: offset={self.metadata.offset} length={self.metadata.length} "
+                f"original={self.metadata.original_size}B stripped={self.metadata.stripped_size}B"
+            )
+
+        if show_cfg:
+            yield from self._cfg_text()
+        if show_summary:
+            yield from self._summary_text()
+            yield from self._opcode_summary_text()
+        if show_warnings:
+            yield from self._warnings_text()
+
     def text_output(
         self,
         show_summary: bool,
@@ -1220,25 +1314,11 @@ class Formatter:
         filter_category: Optional[str] = None,
         search_hex: Optional[str] = None,
     ) -> str:
-        lines = []
-        if show_instructions:
-            lines.extend(self.format_instruction(ins) for ins in self._visible_instructions(filter_category, search_hex))
-
-        if self.metadata.stripped:
-            lines.append("")
-            lines.append(
-                f"Metadata stripped: offset={self.metadata.offset} length={self.metadata.length} "
-                f"original={self.metadata.original_size}B stripped={self.metadata.stripped_size}B"
-            )
-
-        if show_cfg:
-            lines.extend(self._cfg_text())
-        if show_summary:
-            lines.extend(self._summary_text())
-            lines.extend(self._opcode_summary_text())
-        if show_warnings:
-            lines.extend(self._warnings_text())
-        return "\n".join(lines)
+        """Return full text for callers who need an in-memory string."""
+        return "\n".join(self.iter_text_lines(
+            show_summary, show_cfg, show_warnings, show_instructions,
+            filter_category, search_hex,
+        ))
 
     def _cfg_text(self) -> List[str]:
         lines = ["", "Control Flow Edges:"]
@@ -1301,6 +1381,49 @@ class Formatter:
             lines.append(f"  [{w.code}] {location}: {w.message}")
         return lines
 
+    def iter_json_chunks(
+        self,
+        include_cfg: bool = False,
+        include_instructions: bool = True,
+        filter_category: Optional[str] = None,
+        search_hex: Optional[str] = None,
+    ) -> Iterator[str]:
+        """Stream the existing pretty-printed JSON schema one record at a time."""
+        # Keep scalars and arrays separate so large instruction/CFG lists never
+        # need a second, dictionary-based representation in memory.
+        payload: Dict[str, Any] = {
+            "version": VERSION,
+            "metadata": asdict(self.metadata),
+            "summary": asdict(self.analyzer.summary()),
+        }
+        arrays: Dict[str, Iterable[Any]] = {
+            "warnings": self.analyzer.warnings,
+            "instructions": (
+                self._visible_instructions(filter_category, search_hex)
+                if include_instructions else ()
+            ),
+        }
+        if include_cfg:
+            arrays["cfg_edges"] = self.analyzer.edges
+
+        def encode(value: Any) -> str:
+            return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False)
+
+        yield "{"
+        for index, key in enumerate(sorted(payload.keys() | arrays.keys())):
+            yield ("," if index else "") + "\n  " + encode(key) + ": "
+            if key in arrays:
+                yield "["
+                any_items = False
+                for item in arrays[key]:
+                    yield ("," if any_items else "") + "\n    "
+                    yield encode(asdict(item)).replace("\n", "\n    ")
+                    any_items = True
+                yield "\n  ]" if any_items else "]"
+            else:
+                yield encode(payload[key]).replace("\n", "\n  ")
+        yield "\n}"
+
     def json_output(
         self,
         include_cfg: bool = False,
@@ -1308,19 +1431,10 @@ class Formatter:
         filter_category: Optional[str] = None,
         search_hex: Optional[str] = None,
     ) -> str:
-        s = self.analyzer.summary()
-        payload: Dict[str, Any] = {
-            "version": VERSION,
-            "metadata": asdict(self.metadata),
-            "summary": asdict(s),
-            "warnings": [asdict(w) for w in self.analyzer.warnings],
-            "instructions": [
-                asdict(i) for i in self._visible_instructions(filter_category, search_hex)
-            ] if include_instructions else [],
-        }
-        if include_cfg:
-            payload["cfg_edges"] = [asdict(e) for e in self.analyzer.edges]
-        return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+        """Return full JSON for callers who need an in-memory string."""
+        return "".join(self.iter_json_chunks(
+            include_cfg, include_instructions, filter_category, search_hex,
+        ))
 
 
 # -----------------------------------------------------------------------------
@@ -1328,7 +1442,12 @@ class Formatter:
 # -----------------------------------------------------------------------------
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Atomically replace *path* with UTF-8 text when possible.
+    """Atomically replace *path* with UTF-8 text."""
+    atomic_write_chunks(path, (text,))
+
+
+def atomic_write_chunks(path: Path, chunks: Iterable[str]) -> None:
+    """Atomically replace *path* with streamed UTF-8 text when possible.
 
     The temporary file is created in the destination directory so os.replace()
     remains atomic on normal local filesystems. Permissions of an existing
@@ -1337,7 +1456,7 @@ def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     old_mode = None
     try:
-        old_mode = path.stat().st_mode & 0o7777
+        old_mode = path.stat().st_mode & 0o777
     except FileNotFoundError:
         pass
 
@@ -1345,11 +1464,14 @@ def atomic_write_text(path: Path, text: str) -> None:
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
+            fh.writelines(chunks)
             fh.flush()
             os.fsync(fh.fileno())
         if old_mode is not None:
-            os.chmod(tmp, old_mode)
+            try:
+                os.chmod(tmp, old_mode)
+            except OSError:
+                LOG.debug("Could not preserve permissions for %s", path, exc_info=True)
         os.replace(tmp, path)
     except BaseException:
         # Also remove the temporary file on Ctrl-C/SystemExit.
@@ -1503,31 +1625,41 @@ def main() -> int:
         )
 
         if args.json:
-            text = formatter.json_output(
-                include_cfg=args.cfg,
-                include_instructions=not args.summary_only,
-                filter_category=args.category,
-                search_hex=args.search,
-            )
+            def output_chunks() -> Iterator[str]:
+                yield from formatter.iter_json_chunks(
+                    include_cfg=args.cfg,
+                    include_instructions=not args.summary_only,
+                    filter_category=args.category,
+                    search_hex=args.search,
+                )
+                yield "\n"
         else:
-            text = formatter.text_output(
-                show_summary=args.summary or args.summary_only,
-                show_cfg=args.cfg,
-                show_instructions=not args.summary_only,
-                show_warnings=args.warnings,
-                filter_category=args.category,
-                search_hex=args.search,
-            )
+            def output_chunks() -> Iterator[str]:
+                any_lines = False
+                for line in formatter.iter_text_lines(
+                    show_summary=args.summary or args.summary_only,
+                    show_cfg=args.cfg,
+                    show_instructions=not args.summary_only,
+                    show_warnings=args.warnings,
+                    filter_category=args.category,
+                    search_hex=args.search,
+                ):
+                    yield line + "\n"
+                    any_lines = True
+                if not any_lines and args.output is None:
+                    # Preserve print("") behavior for an empty stdout listing.
+                    yield "\n"
 
         if args.output is not None:
             try:
-                atomic_write_text(args.output, text + ("\n" if text else ""))
+                atomic_write_chunks(args.output, output_chunks())
             except OSError as exc:
                 LOG.error("Failed writing %s: %s", args.output, exc)
                 return EXIT_WRITE_ERROR
             LOG.info("Saved output to %s", args.output)
         else:
-            print(text, flush=True)
+            sys.stdout.writelines(output_chunks())
+            sys.stdout.flush()
 
         return EXIT_SUCCESS
 
